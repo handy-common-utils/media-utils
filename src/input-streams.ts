@@ -152,6 +152,13 @@ export interface RandomAccessInput {
    */
   streamFrom(offset: number): ReadableStream<Uint8Array>;
   /**
+   * Reads a small part of the input
+   * @param offset The offset from the beginning of the input
+   * @param length Number of bytes to read
+   * @returns The bytes, or undefined if the input ends before that or the limit doesn't allow reading them
+   */
+  read(offset: number, length: number): Promise<Uint8Array | undefined>;
+  /**
    * Cancels all the streams opened by `streamFrom()`, whether or not their readers have been released.
    */
   close(): void;
@@ -173,6 +180,21 @@ export function createRandomAccessInput(blob: Blob, counter: ReadCounter): Rando
       const limited = createLimitedStream(source, counter);
       opened.push(limited);
       return limited.stream;
+    },
+    async read(offset: number, length: number) {
+      const { maxBytesToRead } = counter;
+      if (offset + length > blob.size || (maxBytesToRead !== undefined && counter.bytesRead + length > maxBytesToRead)) {
+        return;
+      }
+      counter.bytesRead += length;
+      const result = new Uint8Array(length);
+      let filled = 0;
+      const reader = (blob.slice(offset, offset + length).stream() as ReadableStream<Uint8Array>).getReader();
+      for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+        result.set(chunk.value, filled);
+        filled += chunk.value.length;
+      }
+      return filled === length ? result : undefined;
     },
     close() {
       for (const limited of opened.splice(0)) {

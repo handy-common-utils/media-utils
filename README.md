@@ -26,6 +26,11 @@ npm install @handy-common-utils/media-utils
 
 Use `getMediaInfo()` to extract crucial metadata like duration, stream details (video/audio), and codec information from any supported media format. All popular container formats and audio/video codecs are supported.
 
+The SMPTE timecode of the first frame (`timecode`, such as `10:00:00:00`, or `10:00:00;00` for drop-frame) is found
+in MOV/MP4, MXF, MKV/WebM, AVI and WAV files, and is the same as the one reported by ffprobe.
+Use a `Blob` or `getMediaInfoFromFile()` for getting it reliably, because it can be anywhere in the file.
+It is not supported for fragmented MP4 files.
+
 `getMediaInfo()` works with Web Streams. If you'd like to use Node.js Stream or Node.js file system, try `Readable.toWeb()` or `getMediaInfoFromFile()`.
 
 ### Example: Quick Start

@@ -1,4 +1,5 @@
-import { readUInt32LE } from '../codecs/binary';
+import { readUInt32LE, readUtf8 } from '../codecs/binary';
+import { findTimecodeInRiffInfo } from '../codecs/timecode';
 import { mapWaveFormatTagToCodec, parseWaveFormatEx } from '../codecs/waveformatex';
 import { GetMediaInfoOptions, GetMediaInfoResult } from '../get-media-info';
 import { AudioStreamInfo } from '../media-info';
@@ -111,10 +112,20 @@ export async function parseWav(stream: ReadableStream<Uint8Array>, options?: Get
     },
   };
 
+  let timecode: string | undefined;
+  for (let offset = 12; !timecode && offset + 12 <= buffer.length;) {
+    const chunkSize = readUInt32LE(buffer, offset + 4);
+    if (readUtf8(buffer, offset, 4) === 'LIST' && readUtf8(buffer, offset + 8, 4) === 'INFO') {
+      timecode = findTimecodeInRiffInfo(buffer, offset + 12, offset + 8 + chunkSize);
+    }
+    offset += 8 + chunkSize + (chunkSize % 2);
+  }
+
   return {
     container: 'wav',
     containerDetail: 'wav',
     durationInSeconds,
+    ...(timecode && { timecode }),
     videoStreams: [],
     audioStreams: [audioStream],
     bytesRead: buffer.length,

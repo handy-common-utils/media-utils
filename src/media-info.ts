@@ -295,6 +295,21 @@ export interface MediaInfo {
    */
   containerDetail?: string;
   durationInSeconds?: number;
+  /**
+   * SMPTE timecode of the first frame, such as "10:00:00:00" (non-drop-frame) or "10:00:00;00" (drop-frame).
+   * It is undefined if the file has none. A timecode of the video stream is preferred to one of the whole file.
+   *
+   * It is the same as the `timecode` tag reported by ffprobe, and comes from:
+   * - MOV/MP4: the timecode (`tmcd`) track, or the `timecode` key in the metadata
+   * - MXF: the tape or other physical source, or the material package
+   * - MKV/WebM: the `TIMECODE` tag
+   * - AVI/WAV: the `ISMP` chunk in the `INFO` list
+   *
+   * Only the 'media-utils' parser supports it.
+   * When the input is a stream instead of a Blob or a file, the timecode can't be found if it is stored far away from the other metadata,
+   * for example in MOV/MP4 files having the `moov` box at the end. It is not supported for fragmented MP4 files.
+   */
+  timecode?: string;
   videoStreams: VideoStreamInfo[];
   audioStreams: AudioStreamInfo[];
   mimeType?: string;

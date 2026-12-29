@@ -1131,6 +1131,7 @@ export const mediaUtilsTestCases: GetMediaInfoTestCase[] = [
       bytesRead: expect.closeTo(18292066, -7) as any,
       parser: 'media-utils',
       container: 'mxf',
+      timecode: '00:00:00:00',
       containerDetail: 'OP1a',
       durationInSeconds: expect.closeTo(46.55, 1) as any,
       videoStreams: [
@@ -1171,6 +1172,7 @@ export const mediaUtilsTestCases: GetMediaInfoTestCase[] = [
     expectedMediaInfo: {
       bytesRead: expect.closeTo(15362105, -7) as any,
       container: 'mxf',
+      timecode: '00:00:00:00',
       containerDetail: 'OP1a',
       parser: 'media-utils',
       durationInSeconds: expect.closeTo(10, 1) as any,

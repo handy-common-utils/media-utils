@@ -2,10 +2,11 @@
 import { getAacProfileName, parseAudioSpecificConfig } from '../codecs/aac';
 import { BitReader, readUInt16BE as readUInt16BE_bin, readUInt32BE as readUInt32BE_bin, readUtf8, toHex } from '../codecs/binary';
 import { parseMP3Header } from '../codecs/mp3';
+import { formatTimecode, parseTimecodeText } from '../codecs/timecode';
 import { GetMediaInfoOptions, GetMediaInfoResult } from '../get-media-info';
 import { RandomAccessInput } from '../input-streams';
 import { AudioCodecType, AudioStreamInfo, findAudioCodec, findVideoCodec } from '../media-info';
-import { ensureBufferData, setupGlobalLogger, UnsupportedFormatError } from '../utils';
+import { ensureBufferData, ParsingError, setupGlobalLogger, UnsupportedFormatError } from '../utils';
 
 // Constants for Atom Types
 const ATOM_FTYP = 'ftyp';
@@ -27,6 +28,18 @@ const ATOM_STCO = 'stco';
 const ATOM_CO64 = 'co64';
 const _ATOM_MP4A = 'mp4a';
 const ATOM_ESDS = 'esds';
+const ATOM_TREF = 'tref';
+const ATOM_TMCD = 'tmcd';
+const ATOM_UDTA = 'udta';
+const ATOM_META = 'meta';
+
+/** Metadata boxes larger than this (they could have pictures) are not searched for a timecode */
+const MAX_METADATA_SIZE = 4 * 1024 * 1024;
+
+/**
+ * When the input is a stream, this is how far ahead the sample of the timecode track is looked for.
+ */
+const MAX_BYTES_TO_READ_AHEAD_FOR_TIMECODE = 1024 * 1024;
 
 /**
  * When random access is available, skipping at least this number of bytes beyond what has already been buffered
@@ -99,7 +112,13 @@ export type Mp4MediaInfo = Omit<GetMediaInfoResult, 'parser' | 'audioStreams'> &
 
 interface TrackContext {
   id: number;
-  type?: 'video' | 'audio';
+  type?: 'video' | 'audio' | 'timecode';
+  /** Track ID in the file, which other tracks use for referring to this track */
+  trackId?: number;
+  /** Track IDs of the timecode tracks for this track */
+  timecodeTrackIds?: number[];
+  /** Format of the timecode, only for a timecode track */
+  timecodeFormat?: { dropFrame: boolean; framesPerSecond: number };
   codec?: string;
   codecDetail?: string;
   duration?: number;
@@ -136,6 +155,51 @@ interface ChunkInfo {
 }
 
 /**
+ * Lists the boxes in a buffer. It stops at the first one that is not valid, such as the terminator that some QuickTime files have.
+ * @param data The buffer
+ * @param start Position of the first box
+ * @returns Types and contents of the boxes
+ */
+function listBoxes(data: Uint8Array, start = 0): Array<{ type: string; content: Uint8Array }> {
+  const boxes: Array<{ type: string; content: Uint8Array }> = [];
+  let position = start;
+  while (position + 8 <= data.length) {
+    const size = readUInt32BE_bin(data, position);
+    if (size < 8 || position + size > data.length) break;
+    boxes.push({ type: readUtf8(data, position + 4, 4), content: data.subarray(position + 8, position + size) });
+    position += size;
+  }
+  return boxes;
+}
+
+/**
+ * Finds the value of the `timecode` key in a metadata box.
+ * @param meta Content of the 'meta' box
+ * @returns The timecode, or undefined if there is none
+ */
+function findTimecodeInMeta(meta: Uint8Array): string | undefined {
+  // It starts with version and flags in MP4 files, but not in QuickTime files
+  const boxes = listBoxes(meta, meta.length >= 8 && readUtf8(meta, 4, 4) === ATOM_HDLR ? 0 : 4);
+  const keys = boxes.find(({ type }) => type === 'keys')?.content;
+  const items = boxes.find(({ type }) => type === 'ilst')?.content;
+  if (!keys || !items) return undefined;
+
+  // The type of an item is the number of its key, counted from 1. Entries of 'keys' have the structure of boxes.
+  const keyNumber = listBoxes(keys, 8).findIndex(({ content }) => readUtf8(content).toLowerCase() === 'timecode') + 1;
+  if (keyNumber === 0) return undefined;
+  let position = 0;
+  for (const { content } of listBoxes(items)) {
+    if (readUInt32BE_bin(items, position + 4) === keyNumber) {
+      const value = listBoxes(content).find(({ type }) => type === 'data')?.content;
+      // The text is after the type and the locale
+      return value && parseTimecodeText(readUtf8(value.subarray(8)));
+    }
+    position += content.length + 8;
+  }
+  return undefined;
+}
+
+/**
  * Parse MP4 files from a non-seekable ReadableStream.
  *
  * This parser implementation is designed to handle MP4/MOV files atom-by-atom
@@ -169,6 +233,7 @@ export async function parseMp4(stream: ReadableStream<Uint8Array>, options?: Par
 
   const tracks: TrackContext[] = [];
   let currentTrack: TrackContext | undefined;
+  let metadataTimecode: string | undefined;
 
   const mediaInfo: Mp4MediaInfo = {
     container: 'mp4',
@@ -537,12 +602,14 @@ export async function parseMp4(stream: ReadableStream<Uint8Array>, options?: Par
           if (version === 1) {
             await skip(16); // creation, modification
             if (!(await ensureBytes(4))) throw new UnsupportedFormatError('EOF');
-            const _trackId = readUInt32BE();
+            if (currentTrack) currentTrack.trackId = readUInt32BE();
+            else await skip(4);
             await skip(12); // reserved, duration
           } else {
             await skip(8); // creation, modification
             if (!(await ensureBytes(4))) throw new UnsupportedFormatError('EOF');
-            const _trackId = readUInt32BE();
+            if (currentTrack) currentTrack.trackId = readUInt32BE();
+            else await skip(4);
             await skip(8); // reserved, duration
           }
 
@@ -603,8 +670,21 @@ export async function parseMp4(stream: ReadableStream<Uint8Array>, options?: Par
           const handlerType = readString(4);
 
           if (currentTrack) {
-            if (handlerType === 'vide') currentTrack.type = 'video';
-            else if (handlerType === 'soun') currentTrack.type = 'audio';
+            switch (handlerType) {
+              case 'vide': {
+                currentTrack.type = 'video';
+                break;
+              }
+              case 'soun': {
+                currentTrack.type = 'audio';
+                break;
+              }
+              case 'tmcd': {
+                currentTrack.type = 'timecode';
+                break;
+              }
+              // No default
+            }
           }
 
           const parsedSoFar = offset - atomStart;
@@ -614,8 +694,36 @@ export async function parseMp4(stream: ReadableStream<Uint8Array>, options?: Par
 
         case ATOM_MDIA:
         case ATOM_MINF:
-        case ATOM_STBL: {
+        case ATOM_STBL:
+        case ATOM_TREF: {
           // Container atoms, do nothing, loop proceeds to children
+          break;
+        }
+
+        case ATOM_TMCD: {
+          // In 'tref', it is the list of timecode tracks. (The ones in other atoms are not visited by this loop.)
+          if (currentTrack) {
+            currentTrack.timecodeTrackIds = [];
+            while (offset - atomStart + 4 <= atomSize && (await ensureBytes(4))) {
+              currentTrack.timecodeTrackIds.push(readUInt32BE());
+            }
+          }
+          const parsedSoFar = offset - atomStart;
+          if (parsedSoFar < atomSize) await skip(atomSize - parsedSoFar);
+          break;
+        }
+
+        case ATOM_UDTA:
+        case ATOM_META: {
+          const contentSize = atomSize - (offset - atomStart);
+          if (contentSize <= MAX_METADATA_SIZE && (await ensureBytes(contentSize))) {
+            const content = buffer.subarray(bufferOffset, bufferOffset + contentSize);
+            const metas = atomType === ATOM_META ? [content] : listBoxes(content).flatMap((box) => (box.type === ATOM_META ? [box.content] : []));
+            for (const meta of metas) {
+              metadataTimecode ??= findTimecodeInMeta(meta);
+            }
+          }
+          if (contentSize > 0) await skip(contentSize);
           break;
         }
 
@@ -706,7 +814,12 @@ export async function parseMp4(stream: ReadableStream<Uint8Array>, options?: Par
         case ATOM_STCO: {
           // We always parse STCO/CO64 for MP3 tracks to find the first sample for sniffing,
           // even if options.onSamples is false.
-          const needsStco = !!(options?.onSamples || options?.sampleTableInfo || tracks.some((t) => t.codec === 'mp3'));
+          const needsStco = !!(
+            options?.onSamples ||
+            options?.sampleTableInfo ||
+            currentTrack?.type === 'timecode' ||
+            tracks.some((t) => t.codec === 'mp3')
+          );
           if (currentTrack && needsStco) {
             await skip(4); // version, flags
             if (!(await ensureBytes(4))) throw new UnsupportedFormatError('EOF');
@@ -724,7 +837,12 @@ export async function parseMp4(stream: ReadableStream<Uint8Array>, options?: Par
         }
 
         case ATOM_CO64: {
-          const needsCo64 = !!(options?.onSamples || options?.sampleTableInfo || tracks.some((t) => t.codec === 'mp3'));
+          const needsCo64 = !!(
+            options?.onSamples ||
+            options?.sampleTableInfo ||
+            currentTrack?.type === 'timecode' ||
+            tracks.some((t) => t.codec === 'mp3')
+          );
           if (currentTrack && needsCo64) {
             await skip(4); // version, flags
             if (!(await ensureBytes(4))) throw new UnsupportedFormatError('EOF');
@@ -759,6 +877,18 @@ export async function parseMp4(stream: ReadableStream<Uint8Array>, options?: Par
             await skip(6); // reserved
             await skip(2); // data_reference_index
 
+            const isTimecode = format === ATOM_TMCD && currentTrack?.type === 'timecode' && (await ensureBytes(Math.min(entrySize - 16, 17)));
+            if (isTimecode && entrySize >= 33) {
+              await skip(4); // reserved
+              const flags = readUInt32BE();
+              const timeScale = readUInt32BE();
+              const frameDuration = readUInt32BE();
+              const numberOfFrames = readUInt8();
+              currentTrack!.timecodeFormat = {
+                dropFrame: (flags & 1) !== 0,
+                framesPerSecond: timeScale > 0 && frameDuration > 0 ? Math.round(timeScale / frameDuration) : numberOfFrames,
+              };
+            }
             if (currentTrack?.type === 'video') {
               const videoCodec = findVideoCodec(format);
               currentTrack.codec = videoCodec ? videoCodec.code : format;
@@ -1089,6 +1219,41 @@ export async function parseMp4(stream: ReadableStream<Uint8Array>, options?: Par
       }
     }
 
+    /**
+     * Reads the only sample of a timecode track, which is the number of the first frame.
+     * @param track The timecode track
+     * @returns The timecode, or undefined if it can't be read
+     */
+    const readTimecode = async (track: TrackContext): Promise<string | undefined> => {
+      const sampleOffset = (track.stco ?? track.co64)?.[0];
+      if (sampleOffset === undefined || !track.timecodeFormat) return undefined;
+      let sample: Uint8Array | undefined;
+      if (randomAccess) {
+        sample = await randomAccess.read(sampleOffset, 4);
+      } else if (mdatInitialData && sampleOffset >= mdatInitialDataOffset && sampleOffset + 4 <= mdatInitialDataOffset + mdatInitialData.length) {
+        sample = mdatInitialData.subarray(sampleOffset - mdatInitialDataOffset);
+      } else if (sampleOffset >= offset && sampleOffset - offset <= MAX_BYTES_TO_READ_AHEAD_FOR_TIMECODE) {
+        try {
+          await skip(sampleOffset - offset);
+          if (await ensureBytes(4)) sample = buffer.subarray(bufferOffset, bufferOffset + 4);
+        } catch (error) {
+          // Everything else is known already, so neither a limit nor a truncated file should make it fail
+          const { isMaxBytesExceededError, isUnsupportedFormatError } = error as ParsingError;
+          if (!isMaxBytesExceededError && !isUnsupportedFormatError) throw error;
+        }
+      }
+      return sample && formatTimecode(readUInt32BE_bin(sample, 0), track.timecodeFormat.framesPerSecond, track.timecodeFormat.dropFrame);
+    };
+
+    const bytesRead = offset - bytesSkippedBySeeking;
+    if (!options?.onSamples) {
+      const timecodeTracks = tracks.filter((t) => t.type === 'timecode');
+      const isForVideo = ({ trackId }: TrackContext) => tracks.some((t) => t.type === 'video' && t.timecodeTrackIds?.includes(trackId!));
+      const timecodeTrack = timecodeTracks.find((t) => isForVideo(t)) ?? timecodeTracks[0];
+      const timecode = (timecodeTrack && (await readTimecode(timecodeTrack))) ?? metadataTimecode;
+      if (timecode) mediaInfo.timecode = timecode;
+    }
+
     // Process tracks into mediaInfo
     mediaInfo.videoStreams = tracks
       .filter((t) => t.type === 'video')
@@ -1136,7 +1301,7 @@ export async function parseMp4(stream: ReadableStream<Uint8Array>, options?: Par
         return audioStream;
       });
 
-    return { ...mediaInfo, bytesRead: offset - bytesSkippedBySeeking };
+    return { ...mediaInfo, bytesRead };
   } finally {
     reader.cancel().catch(() => {});
     reader.releaseLock();

@@ -1,5 +1,7 @@
-import { readFloat32BE, readFloat64BE, readInt32BE, readUInt, readUtf8 } from '../codecs/binary';
+import { readFloat32BE, readFloat64BE, readInt32BE, readUInt, readUtf8, toHex } from '../codecs/binary';
+import { parseTimecodeText } from '../codecs/timecode';
 import { GetMediaInfoOptions, GetMediaInfoResult } from '../get-media-info';
+import { RandomAccessInput } from '../input-streams';
 import { AudioCodecType, AudioStreamInfo, findAudioCodec, findVideoCodec, VideoCodecType, VideoStreamInfo } from '../media-info';
 import { ensureBufferData, setupGlobalLogger, UnsupportedFormatError } from '../utils';
 
@@ -28,12 +30,29 @@ const TIMECODE_ID = 0xe7;
 const SIMPLE_BLOCK_ID = 0xa3;
 const BLOCK_GROUP_ID = 0xa0;
 const BLOCK_ID = 0xa1;
+const TRACK_UID_ID = 0x73c5;
+const SEEK_HEAD_ID = 0x114d9b74;
+const SEEK_ID = 0x4dbb;
+const SEEK_TARGET_ID = 0x53ab;
+const SEEK_POSITION_ID = 0x53ac;
+const TAGS_ID = 0x1254c367;
+const TAG_ID = 0x7373;
+const TARGETS_ID = 0x63c0;
+const TAG_TRACK_UID_ID = 0x63c5;
+const SIMPLE_TAG_ID = 0x67c8;
+const TAG_NAME_ID = 0x45a3;
+const TAG_STRING_ID = 0x4487;
+
+/** Tags larger than this at the end of the file are not searched for a timecode */
+const MAX_TAGS_SIZE = 4 * 1024 * 1024;
 
 export interface TrackInfo {
   number: number;
   type: number; // 1=video, 2=audio
   codecId: string;
   codecPrivate?: Uint8Array;
+  /** Unique ID as hex, which tags use for referring to the track */
+  uid?: string;
   audio?: {
     samplingFrequency: number;
     channels: number;
@@ -73,6 +92,13 @@ export class MkvParser {
   private generatedMediaInfo?: Omit<GetMediaInfoResult, 'parser'>;
 
   private currentTrack: Partial<TrackInfo> = {};
+
+  /** Position of the content of the segment, which other positions are relative to */
+  private segmentStart = 0;
+  private tagsPosition?: number;
+  private tagsFound = false;
+  /** Timecodes in the tags, with the hex UID of the track if it is not for the whole file */
+  private timecodes: Array<{ trackUid?: string; timecode: string }> = [];
 
   constructor(
     stream: ReadableStream<Uint8Array>,
@@ -160,6 +186,10 @@ export class MkvParser {
               end: this.offset + this.currentElementSize,
             });
 
+            if (this.currentElementId === SEGMENT_ID) {
+              this.segmentStart = this.offset;
+            }
+
             // Initialize track info when entering TrackEntry
             if (this.currentElementId === TRACK_ENTRY_ID) {
               this.currentTrack = {};
@@ -192,7 +222,7 @@ export class MkvParser {
 
         // Check if we are done parsing metadata
         if (this.isReady && !this.onSamples && this.generatedMediaInfo) {
-          return { ...this.generatedMediaInfo, bytesRead: this.offset };
+          return await this.getResult(this.generatedMediaInfo);
         }
       }
     } finally {
@@ -201,10 +231,113 @@ export class MkvParser {
     }
 
     if (this.generatedMediaInfo) {
-      return { ...this.generatedMediaInfo, bytesRead: this.offset };
+      return this.getResult(this.generatedMediaInfo);
     }
 
     throw new UnsupportedFormatError('Stream ended before MKV/WebM info was found');
+  }
+
+  /**
+   * Adds what is only known at the end of parsing.
+   * @param mediaInfo The media information from the headers
+   * @returns The media information with the timecode and the number of bytes read
+   */
+  private async getResult(mediaInfo: Omit<GetMediaInfoResult, 'parser'>): Promise<Omit<GetMediaInfoResult, 'parser'>> {
+    if (!this.tagsFound && !this.onSamples) {
+      await this.readTagsByPosition();
+    }
+    const videoUids = new Set<string | undefined>();
+    for (const track of this.tracks.values()) {
+      if (track.type === 1) videoUids.add(track.uid);
+    }
+    const timecode = (
+      this.timecodes.find(({ trackUid }) => trackUid !== undefined && videoUids.has(trackUid)) ??
+      this.timecodes.find(({ trackUid }) => trackUid === undefined) ??
+      this.timecodes[0]
+    )?.timecode;
+    return { ...mediaInfo, ...(timecode && { timecode }), bytesRead: this.offset };
+  }
+
+  /**
+   * Reads the tags that are after the media data, which is only possible with random access.
+   */
+  private async readTagsByPosition(): Promise<void> {
+    const randomAccess = (this.options as { randomAccess?: RandomAccessInput } | undefined)?.randomAccess;
+    if (!randomAccess || this.tagsPosition === undefined) return;
+    const position = this.segmentStart + this.tagsPosition;
+    // 4 bytes of ID and up to 8 bytes of size
+    const header = await randomAccess.read(position, 12);
+    if (!header || readUInt(header, 0, 4) !== TAGS_ID) return;
+    const { value: size, length } = this.readVintFromBuffer(header, 4);
+    const tags = length > 0 && size <= MAX_TAGS_SIZE ? await randomAccess.read(position + 4 + length, size) : undefined;
+    if (tags) this.processTags(tags);
+  }
+
+  /**
+   * Lists the elements in a buffer. It stops at the first one that is not complete.
+   * @param data The content of the parent element
+   * @returns IDs and contents of the elements
+   */
+  private listElements(data: Uint8Array): Array<{ id: number; content: Uint8Array }> {
+    const elements: Array<{ id: number; content: Uint8Array }> = [];
+    let position = 0;
+    while (position < data.length) {
+      const idLength = this.readVintFromBuffer(data, position).length;
+      if (idLength === 0 || position + idLength >= data.length) break;
+      const size = this.readVintFromBuffer(data, position + idLength);
+      const start = position + idLength + size.length;
+      if (size.length === 0 || !(start + size.value <= data.length)) break;
+      elements.push({ id: readUInt(data, position, idLength), content: data.subarray(start, start + size.value) });
+      position = start + size.value;
+    }
+    return elements;
+  }
+
+  /**
+   * Finds where the tags are.
+   * @param data The content of the SeekHead element
+   */
+  private processSeekHead(data: Uint8Array) {
+    for (const seek of this.listElements(data)) {
+      if (seek.id !== SEEK_ID) continue;
+      const parts = this.listElements(seek.content);
+      const target = parts.find(({ id }) => id === SEEK_TARGET_ID)?.content;
+      const position = parts.find(({ id }) => id === SEEK_POSITION_ID)?.content;
+      if (target && position && readUInt(target, 0, target.length) === TAGS_ID) {
+        this.tagsPosition = readUInt(position, 0, position.length);
+      }
+    }
+  }
+
+  /**
+   * Finds the timecodes in the tags.
+   * @param data The content of the Tags element
+   */
+  private processTags(data: Uint8Array) {
+    this.tagsFound = true;
+    for (const tag of this.listElements(data)) {
+      if (tag.id !== TAG_ID) continue;
+      const parts = this.listElements(tag.content);
+      const targets = parts.find(({ id }) => id === TARGETS_ID)?.content;
+      const uid = targets && this.listElements(targets).find(({ id }) => id === TAG_TRACK_UID_ID)?.content;
+      for (const part of parts) {
+        if (part.id !== SIMPLE_TAG_ID) continue;
+        const fields = this.listElements(part.content);
+        const name = fields.find(({ id }) => id === TAG_NAME_ID)?.content;
+        const value = fields.find(({ id }) => id === TAG_STRING_ID)?.content;
+        const timecode = name && value && readUtf8(name).toUpperCase() === 'TIMECODE' ? parseTimecodeText(readUtf8(value)) : undefined;
+        if (timecode) this.timecodes.push({ trackUid: this.uidToHex(uid), timecode });
+      }
+    }
+  }
+
+  /**
+   * Makes track UIDs comparable. They are 64-bit numbers which can be stored with leading zeros.
+   * @param uid The bytes of the UID
+   * @returns The UID as hex, or undefined for no UID or 0, which means all the tracks
+   */
+  private uidToHex(uid: Uint8Array | undefined): string | undefined {
+    return (uid && toHex(uid).toLowerCase().replace(/^0+/, '')) || undefined;
   }
 
   private readId(offset: number): { value?: number; length: number } {
@@ -285,6 +418,18 @@ export class MkvParser {
       }
       case TRACK_NUMBER_ID: {
         this.getCurrentTrack().number = readUInt(data, 0, data.length);
+        break;
+      }
+      case TRACK_UID_ID: {
+        this.getCurrentTrack().uid = this.uidToHex(data);
+        break;
+      }
+      case SEEK_HEAD_ID: {
+        this.processSeekHead(data);
+        break;
+      }
+      case TAGS_ID: {
+        this.processTags(data);
         break;
       }
       case TRACK_TYPE_ID: {

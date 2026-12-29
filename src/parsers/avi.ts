@@ -1,8 +1,9 @@
 /* eslint-disable max-depth */
+import { findTimecodeInRiffInfo } from '../codecs/timecode';
 import { mapWaveFormatTagToCodec, parseWaveFormatEx } from '../codecs/waveformatex';
 import { GetMediaInfoOptions, GetMediaInfoResult } from '../get-media-info';
 import { findVideoCodec } from '../media-info';
-import { ensureBufferData, setupGlobalLogger, UnsupportedFormatError } from '../utils';
+import { ensureBufferData, ParsingError, setupGlobalLogger, UnsupportedFormatError } from '../utils';
 
 interface AviMainHeader {
   microSecPerFrame: number;
@@ -40,6 +41,9 @@ interface AudioFormat {
     samplesPerBlock: number;
   };
 }
+
+/** Chunks larger than this between the headers and the media data are not searched for a timecode */
+const MAX_INFO_SIZE = 1024 * 1024;
 
 /**
  * Callback function to receive audio samples from AVI movi LIST
@@ -296,10 +300,34 @@ export async function parseAvi(stream: ReadableStream<Uint8Array>, options?: Par
       throw new UnsupportedFormatError('No AVI header found');
     }
 
+    const bytesRead = offset;
+    let timecode: string | undefined;
+    if (!options?.onSamples) {
+      try {
+        // The INFO list is between the headers and the media data
+        while (!timecode && (await ensureBytes(12))) {
+          const chunkId = read4CC();
+          const chunkSize = readUInt32LE();
+          if (chunkSize > MAX_INFO_SIZE || !(await ensureBytes(chunkSize))) break;
+          const chunkEnd = offset + chunkSize;
+          if (chunkId === 'LIST') {
+            const listType = read4CC();
+            if (listType === 'movi') break;
+            if (listType === 'INFO') timecode = findTimecodeInRiffInfo(buffer, offset, chunkEnd);
+          }
+          offset = chunkEnd + (chunkSize % 2);
+        }
+      } catch (error) {
+        // Everything else is known already, so the limit should not make it fail
+        if (!(error as ParsingError).isMaxBytesExceededError) throw error;
+      }
+    }
+
     // Build MediaInfo
     const mediaInfo: Omit<GetMediaInfoResult, 'parser'> = {
       container: 'avi',
       containerDetail: 'avi',
+      ...(timecode && { timecode }),
       videoStreams: [],
       audioStreams: [],
     };
@@ -362,7 +390,7 @@ export async function parseAvi(stream: ReadableStream<Uint8Array>, options?: Par
       mediaInfo.durationInSeconds = undefined;
     }
 
-    return { ...mediaInfo, bytesRead: offset };
+    return { ...mediaInfo, bytesRead };
   } finally {
     reader.cancel().catch(() => {});
     reader.releaseLock();

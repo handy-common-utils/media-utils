@@ -1,6 +1,7 @@
 /* eslint-disable max-depth */
 /* eslint-disable indent */
 import { concatUint8Arrays, readBigInt64BE, readInt32BE, readUInt16BE, readUInt32BE, toHex } from '../codecs/binary';
+import { formatTimecode } from '../codecs/timecode';
 import { GetMediaInfoOptions, GetMediaInfoResult } from '../get-media-info';
 import { AudioStreamInfo, VideoStreamInfo } from '../media-info';
 import { UnsupportedFormatError } from '../utils';
@@ -28,6 +29,7 @@ const SOURCE_PACKAGE_KEY = new Uint8Array([0x06, 0x0e, 0x2b, 0x34, 0x02, 0x53, 0
 const TRACK_KEY = new Uint8Array([0x06, 0x0e, 0x2b, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0d, 0x01, 0x01, 0x01, 0x01, 0x01, 0x3b, 0x00]);
 const SEQUENCE_KEY = new Uint8Array([0x06, 0x0e, 0x2b, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0d, 0x01, 0x01, 0x01, 0x01, 0x01, 0x0f, 0x00]);
 const SOURCE_CLIP_KEY = new Uint8Array([0x06, 0x0e, 0x2b, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0d, 0x01, 0x01, 0x01, 0x01, 0x01, 0x11, 0x00]);
+const TIMECODE_COMPONENT_KEY = new Uint8Array([0x06, 0x0e, 0x2b, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0d, 0x01, 0x01, 0x01, 0x01, 0x01, 0x14, 0x00]);
 const MULTIPLE_DESCRIPTOR_KEY = new Uint8Array([0x06, 0x0e, 0x2b, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0d, 0x01, 0x01, 0x01, 0x01, 0x01, 0x44, 0x00]);
 const CDCI_ESSENCE_DESCRIPTOR_KEY = new Uint8Array([0x06, 0x0e, 0x2b, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0d, 0x01, 0x01, 0x01, 0x01, 0x01, 0x28, 0x00]);
 const MPEG_VIDEO_DESCRIPTOR_KEY = new Uint8Array([0x06, 0x0e, 0x2b, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0d, 0x01, 0x01, 0x01, 0x01, 0x01, 0x51, 0x00]);
@@ -133,6 +135,89 @@ function decodeMetadataSet(key: Uint8Array, valueBytes: Uint8Array): MXFMetadata
     propOffset += 4 + l;
   }
   return { key, instanceUID: instUID, properties };
+}
+
+/**
+ * Finds the timecode of an MXF file.
+ *
+ * The timecode of the tape (or any other physical source) that the video comes from is preferred,
+ * otherwise it is the one of the material package, which is what the file presents to players.
+ * @param sets All the metadata sets
+ * @param lookup The metadata sets by their instance UID
+ * @returns The timecode, or undefined if there is none
+ */
+function findTimecode(sets: MXFMetadataSet[], lookup: Map<string, MXFMetadataSet>): string | undefined {
+  /**
+   * Resolves the references in a property.
+   * @param set The metadata set having the property, which could be undefined
+   * @param tag Tag of the property, whose value is either one reference or an array of them
+   * @returns The metadata sets that are referred to
+   */
+  const resolve = (set: MXFMetadataSet | undefined, tag: number): MXFMetadataSet[] => {
+    const value = set?.properties.get(tag);
+    if (!value) return [];
+    const isArray = value.length !== 16;
+    const count = isArray ? (value.length >= 8 ? readUInt32BE(value, 0) : 0) : 1;
+    const found: MXFMetadataSet[] = [];
+    for (let i = 0; i < count; i++) {
+      const start = isArray ? 8 + i * 16 : 0;
+      const target = start + 16 <= value.length ? lookup.get(toHex(value.subarray(start, start + 16))) : undefined;
+      if (target) found.push(target);
+    }
+    return found;
+  };
+  const tracksOf = (pkg: MXFMetadataSet | undefined) => resolve(pkg, 0x4403);
+  const componentsOf = (track: MXFMetadataSet) =>
+    resolve(track, 0x4803).flatMap((segment) => (compareUUID(segment.key, SEQUENCE_KEY) ? resolve(segment, 0x1001) : [segment]));
+  const sourceClipOf = (track: MXFMetadataSet) => componentsOf(track).find((component) => compareUUID(component.key, SOURCE_CLIP_KEY));
+  const editRateOf = (track: MXFMetadataSet) => {
+    const value = track.properties.get(0x4b01);
+    return value ? readInt32BE(value, 0) / readInt32BE(value, 4) : NaN;
+  };
+
+  /**
+   * Gets the timecode of a package.
+   * @param pkg The package
+   * @param getFramesToAdd Gets the number of frames between the start of the package and the start of the video
+   * @returns The timecode, or undefined if the package has none
+   */
+  const timecodeOf = (pkg: MXFMetadataSet | undefined, getFramesToAdd: (track: MXFMetadataSet) => number = () => 0): string | undefined => {
+    for (const track of tracksOf(pkg)) {
+      const component = componentsOf(track).find(({ key }) => compareUUID(key, TIMECODE_COMPONENT_KEY));
+      const start = component?.properties.get(0x1501);
+      const base = component?.properties.get(0x1502);
+      if (start && base) {
+        const dropFrame = component!.properties.get(0x1503)?.[0] === 1;
+        return formatTimecode(Number(readBigInt64BE(start, 0)) + getFramesToAdd(track), readUInt16BE(base, 0), dropFrame);
+      }
+    }
+    return undefined;
+  };
+
+  const findSourcePackage = (clip: MXFMetadataSet | undefined) => {
+    const uid = clip?.properties.get(0x1101);
+    return uid && sets.find((set) => compareUUID(set.key, SOURCE_PACKAGE_KEY) && compareUUID(set.properties.get(0x4401), uid));
+  };
+
+  const material = sets.find((set) => compareUUID(set.key, MATERIAL_PACKAGE_KEY));
+  const fromPhysicalSource: Array<{ isVideo: boolean; timecode: string }> = [];
+  for (const materialTrack of tracksOf(material)) {
+    // material package -> file package (having the media in this file) -> physical package
+    const materialClip = sourceClipOf(materialTrack);
+    const trackId = materialClip?.properties.get(0x1102);
+    const fileTrack = tracksOf(findSourcePackage(materialClip)).find((track) =>
+      compareUUID(track.properties.get(0x4801), trackId ?? new Uint8Array(0)),
+    );
+    const fileClip = fileTrack && sourceClipOf(fileTrack);
+    const physical = findSourcePackage(fileClip);
+    if (!fileTrack || !physical) continue;
+    const startPosition = fileClip!.properties.get(0x1201);
+    const position = startPosition ? Number(readBigInt64BE(startPosition, 0)) : 0;
+    const timecode = timecodeOf(physical, (track) => (position === 0 ? 0 : Math.round((position * editRateOf(track)) / editRateOf(fileTrack))));
+    const trackNumber = fileTrack.properties.get(0x4804);
+    if (timecode) fromPhysicalSource.push({ isVideo: trackNumber?.[0] === 0x15, timecode });
+  }
+  return (fromPhysicalSource.find(({ isVideo }) => isVideo) ?? fromPhysicalSource[0])?.timecode ?? timecodeOf(material);
 }
 
 /**
@@ -540,10 +625,12 @@ export async function parseMxf(
   for (const s of audioStreams) s.durationInSeconds = finalDuration;
   for (const s of videoStreams) s.durationInSeconds = finalDuration;
 
+  const timecode = findTimecode(metadataSetsRaw, metadataSetsLookup);
   return {
     container: 'mxf',
     containerDetail: operationalPattern,
     durationInSeconds: finalDuration,
+    ...(timecode && { timecode }),
     audioStreams,
     videoStreams,
     bytesRead: context.bytesRead,
