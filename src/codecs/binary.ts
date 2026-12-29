@@ -34,7 +34,8 @@ export function readUInt32LE(buffer: Uint8Array, offset: number): number {
   if (offset + 4 > buffer.length) {
     throw new UnsupportedFormatError(`Insufficient data for reading uint32 at offset ${offset} from a buffer of size ${buffer.length}`);
   }
-  return buffer[offset] | (buffer[offset + 1] << 8) | (buffer[offset + 2] << 16) | (buffer[offset + 3] << 24);
+  // Bitwise operators give a signed result, >>> 0 converts it to unsigned
+  return (buffer[offset] | (buffer[offset + 1] << 8) | (buffer[offset + 2] << 16) | (buffer[offset + 3] << 24)) >>> 0;
 }
 
 /**
@@ -176,7 +177,8 @@ export function readUInt32BE(buffer: Uint8Array, offset: number): number {
   if (offset + 4 > buffer.length) {
     throw new UnsupportedFormatError(`Insufficient data for reading uint32 at offset ${offset} from a buffer of size ${buffer.length}`);
   }
-  return (buffer[offset] << 24) | (buffer[offset + 1] << 16) | (buffer[offset + 2] << 8) | buffer[offset + 3];
+  // Bitwise operators give a signed result, >>> 0 converts it to unsigned
+  return ((buffer[offset] << 24) | (buffer[offset + 1] << 16) | (buffer[offset + 2] << 8) | buffer[offset + 3]) >>> 0;
 }
 
 /**

@@ -107,7 +107,8 @@ export interface ParserRelatedOptions {
  * A Blob allows random access, so that the data can be read more than once and parts of it can be skipped.
  * For example, for an MP4/MOV file with the `moov` box after the `mdat` box,
  * the media data in the `mdat` box is skipped instead of being read.
- * In Node.js (19.8 or later), a file can be opened as a Blob with `fs.openAsBlob(path)`.
+ * In Node.js (19.8 or later), a file can be opened as a Blob with `fs.openAsBlob(path)`,
+ * but some versions report a wrong size for files over 4 GB. The `*FromFile` functions don't have that limitation.
  */
 export type MediaInput = ReadableStream<Uint8Array> | Blob;
 

@@ -1,3 +1,4 @@
+import { readUInt32LE } from '../codecs/binary';
 import { mapWaveFormatTagToCodec, parseWaveFormatEx } from '../codecs/waveformatex';
 import { GetMediaInfoOptions, GetMediaInfoResult } from '../get-media-info';
 import { AudioStreamInfo } from '../media-info';
@@ -43,7 +44,7 @@ export async function parseWav(stream: ReadableStream<Uint8Array>, options?: Get
       break;
     }
 
-    const chunkSize = buffer[fmtOffset + 4] | (buffer[fmtOffset + 5] << 8) | (buffer[fmtOffset + 6] << 16) | (buffer[fmtOffset + 7] << 24);
+    const chunkSize = readUInt32LE(buffer, fmtOffset + 4);
     fmtOffset += 8 + chunkSize;
   }
 
@@ -52,7 +53,7 @@ export async function parseWav(stream: ReadableStream<Uint8Array>, options?: Get
   }
 
   // Parse fmt chunk (must be at least 16 bytes)
-  const fmtChunkSize = buffer[fmtOffset + 4] | (buffer[fmtOffset + 5] << 8) | (buffer[fmtOffset + 6] << 16) | (buffer[fmtOffset + 7] << 24);
+  const fmtChunkSize = readUInt32LE(buffer, fmtOffset + 4);
   if (fmtChunkSize < 16 || fmtOffset + 8 + 16 > buffer.length) {
     throw new UnsupportedFormatError('Not a WAV file: invalid fmt chunk');
   }
@@ -80,7 +81,7 @@ export async function parseWav(stream: ReadableStream<Uint8Array>, options?: Get
   while (dataOffset < buffer.length - 8) {
     // eslint-disable-next-line unicorn/prefer-code-point
     const chunkId = String.fromCharCode(buffer[dataOffset], buffer[dataOffset + 1], buffer[dataOffset + 2], buffer[dataOffset + 3]);
-    const chunkSize = buffer[dataOffset + 4] | (buffer[dataOffset + 5] << 8) | (buffer[dataOffset + 6] << 16) | (buffer[dataOffset + 7] << 24);
+    const chunkSize = readUInt32LE(buffer, dataOffset + 4);
 
     if (chunkId === 'data') {
       dataSize = chunkSize;

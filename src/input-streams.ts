@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-require-imports, unicorn/prefer-module */
 import { isBlobInput, MaxBytesExceededError, MediaInput } from './utils';
 
 // Internal helpers for reading the input with counting, limiting and random access.
@@ -196,4 +197,78 @@ export function openInputStream(input: MediaInput, maxBytesToRead?: number): { s
     return { stream: randomAccess.streamFrom(0), close: () => randomAccess.close() };
   }
   return { stream: input, close: () => {} };
+}
+
+/**
+ * Number of bytes read from a file each time
+ */
+const FILE_READ_SIZE = 64 * 1024;
+
+/**
+ * Opens a file for random access, as an object having the parts of the Blob interface needed for a {@link MediaInput}.
+ *
+ * It is used instead of `fs.openAsBlob()`, which in some Node.js versions reports the size of a file modulo 4 GB.
+ * The file is opened only when a stream is read, and closed when that stream ends, fails or is cancelled.
+ * This function works in Node.js environment but not in browser.
+ * @param filePath The path to the file
+ * @returns The Blob-like object
+ * @internal
+ */
+export async function openFileAsMediaInput(filePath: string): Promise<Blob> {
+  const fsPromises = require('node:fs/promises');
+  const { size } = await fsPromises.stat(filePath);
+
+  const createView = (start: number, end: number) => ({
+    size: end - start,
+    type: '',
+    slice(from = 0, to = end - start) {
+      const resolve = (position: number) => (position < 0 ? Math.max(end + position, start) : Math.min(start + position, end));
+      const newStart = resolve(from);
+      return createView(newStart, Math.max(resolve(to), newStart));
+    },
+    stream(): ReadableStream<Uint8Array> {
+      let position = start;
+      let fileHandle: any;
+      let cancelled = false;
+      const close = async () => {
+        const opened = fileHandle;
+        fileHandle = undefined;
+        await opened?.close();
+      };
+      return new ReadableStream<Uint8Array>(
+        {
+          async pull(controller) {
+            try {
+              fileHandle ??= await fsPromises.open(filePath, 'r');
+              const chunk = new Uint8Array(Math.min(FILE_READ_SIZE, end - position));
+              const { bytesRead } = chunk.length > 0 ? await fileHandle.read(chunk, 0, chunk.length, position) : { bytesRead: 0 };
+              // Cancelling could have happened while the file was being opened or read
+              if (cancelled) {
+                await close();
+                return;
+              }
+              if (bytesRead === 0) {
+                await close();
+                controller.close();
+                return;
+              }
+              position += bytesRead;
+              // A copy rather than a view for a short read, because some consumers use chunk.buffer directly.
+              controller.enqueue(bytesRead === chunk.length ? chunk : chunk.slice(0, bytesRead));
+            } catch (error) {
+              await close();
+              throw error;
+            }
+          },
+          cancel() {
+            cancelled = true;
+            return close();
+          },
+        },
+        { highWaterMark: 0 },
+      );
+    },
+  });
+
+  return createView(0, size) as unknown as Blob;
 }

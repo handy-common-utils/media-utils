@@ -1,6 +1,4 @@
-/* eslint-disable @typescript-eslint/no-require-imports, unicorn/prefer-module */
-
-import { createLimitedStream, validateMaxBytesToRead } from './input-streams';
+import { createLimitedStream, openFileAsMediaInput, validateMaxBytesToRead } from './input-streams';
 import { MediaInfo } from './media-info';
 import { FallbackChainParserAdapter, MediaParserAdapter } from './parsers/adapter';
 import { InhouseParserAdapter } from './parsers/inhouse-parsers-adapter';
@@ -150,15 +148,13 @@ export async function getMediaInfo(input: MediaInput, optionsInput?: GetMediaInf
 
 /**
  * Get media information from a file path.
- * The file is read as a Blob (using Node.js `fs.openAsBlob()`), which allows random access
- * without keeping much data in memory.
+ * The file is read through random access, which avoids keeping much data in memory.
  * This function works in Node.js environment but not in browser.
  * @param filePath The path to the media file
  * @param options Options for the parser
  * @returns The media information
  */
 export async function getMediaInfoFromFile(filePath: string, options?: GetMediaInfoOptions): Promise<GetMediaInfoResult> {
-  const fs = require('node:fs');
-  const blob = await fs.openAsBlob(filePath);
+  const blob = await openFileAsMediaInput(filePath);
   return getMediaInfo(blob, options);
 }

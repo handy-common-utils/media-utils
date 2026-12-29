@@ -576,12 +576,15 @@ export async function parseMp4(stream: ReadableStream<Uint8Array>, options?: Par
             timeScale = readUInt32BE();
             const durHigh = readUInt32BE();
             const durLow = readUInt32BE();
-            duration = durHigh * 0x100000000 + durLow;
+            // All bits set means that the duration is unknown
+            duration = durHigh === 0xffffffff && durLow === 0xffffffff ? 0 : durHigh * 0x100000000 + durLow;
           } else {
             await skip(8);
             if (!(await ensureBytes(8))) throw new UnsupportedFormatError('EOF');
             timeScale = readUInt32BE();
             duration = readUInt32BE();
+            // All bits set means that the duration is unknown
+            if (duration === 0xffffffff) duration = 0;
           }
 
           if (currentTrack) {
@@ -1021,12 +1024,15 @@ export async function parseMp4(stream: ReadableStream<Uint8Array>, options?: Par
             timeScale = readUInt32BE();
             const durHigh = readUInt32BE();
             const durLow = readUInt32BE();
-            duration = durHigh * 0x100000000 + durLow;
+            // All bits set means that the duration is unknown
+            duration = durHigh === 0xffffffff && durLow === 0xffffffff ? 0 : durHigh * 0x100000000 + durLow;
           } else {
             await skip(8);
             if (!(await ensureBytes(8))) throw new UnsupportedFormatError('EOF');
             timeScale = readUInt32BE();
             duration = readUInt32BE();
+            // All bits set means that the duration is unknown
+            if (duration === 0xffffffff) duration = 0;
           }
 
           if (timeScale > 0) mediaInfo.durationInSeconds = duration / timeScale;

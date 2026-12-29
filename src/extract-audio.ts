@@ -10,7 +10,7 @@ import { extractFromMpegTs } from './extractors/mpegts-extractor';
 import { extractFromMxf } from './extractors/mxf-extractor';
 import { findAudioStreamToBeExtracted } from './extractors/utils';
 import { getMediaInfo, GetMediaInfoOptions, GetMediaInfoResult } from './get-media-info';
-import { createLimitedStream, LimitedStream, validateMaxBytesToRead } from './input-streams';
+import { createLimitedStream, LimitedStream, openFileAsMediaInput, validateMaxBytesToRead } from './input-streams';
 import { AsfMediaInfo } from './parsers/asf';
 import { Mp4AudioStreamInfo, Mp4MediaInfo } from './parsers/mp4';
 import { isBlobInput, MediaInput, ParserRelatedOptions, setupGlobalLogger, UnsupportedFormatError } from './utils';
@@ -223,15 +223,14 @@ export async function extractAudio(input: MediaInput, output: WritableStream<Uin
 
 /**
  * Extract raw audio data from a file
- * The file is read as a Blob (using Node.js `fs.openAsBlob()`), which avoids buffering large amounts of data in memory.
+ * The file is read through random access, which avoids buffering large amounts of data in memory.
  * This function works in Node.js environment but not in browser.
  * @param filePath The path to the media file
  * @param output The output stream to write extracted audio to
  * @param options Options for the extraction process
  */
 export async function extractAudioFromFile(filePath: string, output: WritableStream<Uint8Array>, options?: ExtractAudioOptions): Promise<void> {
-  const fs = require('node:fs');
-  const blob = await fs.openAsBlob(filePath);
+  const blob = await openFileAsMediaInput(filePath);
   await extractAudio(blob, output, options);
 }
 
